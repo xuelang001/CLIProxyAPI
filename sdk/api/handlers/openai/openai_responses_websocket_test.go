@@ -2070,3 +2070,197 @@ func TestNormalizeSubsequentRequestAssistantInputTriggersTranscriptReplacement(t
 		t.Fatalf("input[0].id = %q, want %q", input[0].Get("id").String(), "msg-3")
 	}
 }
+
+func TestDedupeInputItemsByID(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		wantIDs []string
+		wantErr bool
+	}{
+		{
+			name:    "no duplicates",
+			input:   `[{"id":"a","type":"message"},{"id":"b","type":"message"}]`,
+			wantIDs: []string{"a", "b"},
+		},
+		{
+			name:    "duplicate IDs keeps last occurrence",
+			input:   `[{"id":"a","type":"message","v":1},{"id":"b","type":"message"},{"id":"a","type":"message","v":2}]`,
+			wantIDs: []string{"b", "a"},
+		},
+		{
+			name:    "items without ID are preserved",
+			input:   `[{"type":"message"},{"id":"a","type":"message"},{"type":"message"},{"id":"a","type":"message","v":2}]`,
+			wantIDs: []string{"", "", "a"},
+		},
+		{
+			name:    "empty array",
+			input:   `[]`,
+			wantIDs: []string{},
+		},
+		{
+			name:    "empty string returns empty array",
+			input:   ``,
+			wantIDs: []string{},
+		},
+		{
+			name:    "triple duplicate keeps only last",
+			input:   `[{"id":"x","v":1},{"id":"x","v":2},{"id":"x","v":3}]`,
+			wantIDs: []string{"x"},
+		},
+		{
+			name:    "invalid JSON returns error",
+			input:   `not json`,
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := dedupeInputItemsByID(tc.input)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			items := gjson.Parse(result).Array()
+			if len(items) != len(tc.wantIDs) {
+				t.Fatalf("result len = %d, want %d: %s", len(items), len(tc.wantIDs), result)
+			}
+			for i, want := range tc.wantIDs {
+				got := items[i].Get("id").String()
+				if got != want {
+					t.Fatalf("item[%d].id = %q, want %q", i, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestDedupeResponsesWebsocketInputItemsByID(t *testing.T) {
+	tests := []struct {
+		name    string
+		payload string
+		wantIDs []string
+	}{
+		{
+			name:    "duplicate input item IDs are deduplicated",
+			payload: `{"type":"response.create","model":"m","input":[{"id":"msg-1","type":"message"},{"id":"msg-2","type":"message"},{"id":"msg-1","type":"message","v":2}]}`,
+			wantIDs: []string{"msg-2", "msg-1"},
+		},
+		{
+			name:    "no input field returns payload unchanged",
+			payload: `{"type":"response.create","model":"m"}`,
+			wantIDs: nil,
+		},
+		{
+			name:    "input is not array returns payload unchanged",
+			payload: `{"type":"response.create","input":"not-array"}`,
+			wantIDs: nil,
+		},
+		{
+			name:    "no duplicates returns same items",
+			payload: `{"type":"response.create","input":[{"id":"a"},{"id":"b"},{"id":"c"}]}`,
+			wantIDs: []string{"a", "b", "c"},
+		},
+		{
+			name:    "multiple duplicate pairs",
+			payload: `{"type":"response.create","input":[{"id":"a","v":1},{"id":"b","v":1},{"id":"a","v":2},{"id":"b","v":2}]}`,
+			wantIDs: []string{"a", "b"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			result := dedupeResponsesWebsocketInputItemsByID([]byte(tc.payload))
+			if tc.wantIDs == nil {
+				if string(result) != tc.payload {
+					t.Fatalf("expected payload unchanged, got %s", result)
+				}
+				return
+			}
+			items := gjson.GetBytes(result, "input").Array()
+			if len(items) != len(tc.wantIDs) {
+				t.Fatalf("input len = %d, want %d: %s", len(items), len(tc.wantIDs), result)
+			}
+			for i, want := range tc.wantIDs {
+				got := items[i].Get("id").String()
+				if got != want {
+					t.Fatalf("input[%d].id = %q, want %q", i, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestResponsesWebsocketDeduplicatesDuplicateInputItems(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	executor := &websocketCaptureExecutor{}
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(executor)
+	auth := &coreauth.Auth{ID: "auth-dedup", Provider: executor.Identifier(), Status: coreauth.StatusActive}
+	if _, err := manager.Register(context.Background(), auth); err != nil {
+		t.Fatalf("Register auth: %v", err)
+	}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: "test-model"}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(auth.ID)
+	})
+
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	h := NewOpenAIResponsesAPIHandler(base)
+	router := gin.New()
+	router.GET("/v1/responses/ws", h.ResponsesWebsocket)
+
+	server := httptest.NewServer(router)
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses/ws"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial websocket: %v", err)
+	}
+	defer func() {
+		if errClose := conn.Close(); errClose != nil {
+			t.Fatalf("close websocket: %v", errClose)
+		}
+	}()
+
+	// Send a request with duplicate input item IDs: msg-1 appears twice.
+	// The dedup logic should keep only the last occurrence of msg-1.
+	request := `{"type":"response.create","model":"test-model","input":[{"type":"message","id":"msg-1","content":"first"},{"type":"message","id":"msg-2","content":"unique"},{"type":"message","id":"msg-1","content":"updated"}]}`
+	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(request)); errWrite != nil {
+		t.Fatalf("write websocket message: %v", errWrite)
+	}
+
+	_, payload, errRead := conn.ReadMessage()
+	if errRead != nil {
+		t.Fatalf("read websocket message: %v", errRead)
+	}
+	if got := gjson.GetBytes(payload, "type").String(); got != wsEventTypeCompleted {
+		t.Fatalf("response type = %s, want %s", got, wsEventTypeCompleted)
+	}
+
+	if executor.streamCalls != 1 {
+		t.Fatalf("stream calls = %d, want 1", executor.streamCalls)
+	}
+	forwarded := executor.payloads[0]
+	input := gjson.GetBytes(forwarded, "input").Array()
+	if len(input) != 2 {
+		t.Fatalf("forwarded input len = %d, want 2 (after dedup): %s", len(input), forwarded)
+	}
+	if input[0].Get("id").String() != "msg-2" {
+		t.Fatalf("input[0].id = %q, want %q", input[0].Get("id").String(), "msg-2")
+	}
+	if input[1].Get("id").String() != "msg-1" {
+		t.Fatalf("input[1].id = %q, want %q", input[1].Get("id").String(), "msg-1")
+	}
+	if input[1].Get("content").String() != "updated" {
+		t.Fatalf("input[1].content = %q, want %q (should keep last occurrence)", input[1].Get("content").String(), "updated")
+	}
+}
